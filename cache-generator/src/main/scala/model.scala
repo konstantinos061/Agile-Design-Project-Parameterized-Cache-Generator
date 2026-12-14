@@ -22,6 +22,9 @@ object ReplacementPolicy {
   }
 }
 
+/** Host-side target description shared by hardware validation and experiment tools. */
+case class FaultTarget(name: String, code: Int, bitWidth: Int)
+
 case class CacheConfig(
     capacityBytes: Int = 4096, // total data capacity
     addrWidth: Int = 32,
@@ -31,7 +34,8 @@ case class CacheConfig(
     writePolicy: WritePolicy = WriteBack,
     numWays: Int = 1,
     replacementPolicy: ReplacementPolicy = RoundRobin,
-    lfsrSeed: BigInt = 1
+    lfsrSeed: BigInt = 1,
+    enableFaultInjection: Boolean = false
 ) {
   require(isPow2(capacityBytes), "capacityBytes must be a power of two")
   require(isPow2(lineBytes), "lineBytes must be a power of two")
@@ -67,6 +71,17 @@ case class CacheConfig(
   val wordBits = wordBytes * 8
   val beatBits = memBeatBytes * 8
   val lineBits = lineBytes * 8
+
+  // Include an out-of-range value even for power-of-two and singleton geometries.
+  val faultSetBits = math.max(1, log2Ceil(numSets + 1))
+  val faultWayBits = math.max(1, log2Ceil(numWays + 1))
+  val faultBitBits = math.max(1, log2Ceil(math.max(lineBits, tagBits) + 1))
+  val faultTargets: Seq[FaultTarget] = Seq(
+    FaultTarget("data", FaultStructure.dataCode, lineBits),
+    FaultTarget("tag", FaultStructure.tagCode, tagBits),
+    FaultTarget("valid", FaultStructure.validCode, 1),
+    FaultTarget("dirty", FaultStructure.dirtyCode, 1)
+  )
 
   // Address split: | tag | index | offset |
   def tagOf(a: UInt): UInt = a(addrWidth - 1, indexBits + offsetBits)
@@ -123,6 +138,40 @@ class MemWriteResp(cfg: CacheConfig) extends Bundle {
   val ack = Bool()
 }
 
+/** Stable wire encodings; values 4 through 7 are reserved. */
+object FaultStructure {
+  val width = 3
+  val dataCode = 0
+  val tagCode = 1
+  val validCode = 2
+  val dirtyCode = 3
+  def data: UInt = dataCode.U(width.W)
+  def tag: UInt = tagCode.U(width.W)
+  def valid: UInt = validCode.U(width.W)
+  def dirty: UInt = dirtyCode.U(width.W)
+}
+
+class FaultCommand(cfg: CacheConfig) extends Bundle {
+  val structure = UInt(FaultStructure.width.W)
+  val set = UInt(cfg.faultSetBits.W)
+  val way = UInt(cfg.faultWayBits.W)
+  // Data bits run from bit zero of the lowest-addressed byte through the line.
+  val bit = UInt(cfg.faultBitBits.W)
+}
+
+object FaultStatus extends ChiselEnum {
+  val applied, unsupportedStructure, invalidSet, invalidWay, invalidBit = Value
+}
+
+class FaultCompletion extends Bundle {
+  val status = FaultStatus()
+}
+
+class FaultInjectionIO(cfg: CacheConfig) extends Bundle {
+  val cmd = Flipped(Decoupled(new FaultCommand(cfg)))
+  val resp = Decoupled(new FaultCompletion)
+}
+
 class CacheIO(cfg: CacheConfig) extends Bundle {
   val req = Flipped(Decoupled(new CacheReq(cfg)))
   val resp = Decoupled(new CacheResp(cfg))
@@ -132,6 +181,7 @@ class CacheIO(cfg: CacheConfig) extends Bundle {
   val memWriteData = Decoupled(new MemWriteData(cfg))
   val memWriteResp = Flipped(Decoupled(new MemWriteResp(cfg)))
   val stat = Output(new CacheStats(cfg))
+  val fault = if (cfg.enableFaultInjection) Some(new FaultInjectionIO(cfg)) else None
 }
 
 class CacheStats(cfg: CacheConfig) extends Bundle {

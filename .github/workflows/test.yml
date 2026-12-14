@@ -59,10 +59,12 @@ jobs:
             integration/wildcat/project/build.properties
       - uses: sbt/setup-sbt@v1
       - name: Run self-contained integration suites
-        run: sbt -batch "testOnly adapter.* memory.DelayedMemSpec device.* wildcat.RegisterFileTest wildcat.DataMemoryStallTest wildcat.CachedProgramSpec"
+        run: sbt -batch "testOnly adapter.* memory.DelayedMemSpec device.* wildcat.RegisterFileTest wildcat.DataMemoryStallTest wildcat.CachedProgramSpec wildcat.FaultProgramSpec"
       - if: always()
         uses: actions/upload-artifact@v4
         with:
           name: wildcat-test-reports
-          path: integration/wildcat/target/test-reports/
+          path: |
+            integration/wildcat/target/test-reports/
+            integration/wildcat/target/fault-injection/stage3/
           if-no-files-found: error

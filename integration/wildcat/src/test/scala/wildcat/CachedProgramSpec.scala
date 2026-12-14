@@ -15,6 +15,7 @@ class CachedProgramTop(cfg: CacheConfig, latency: Int) extends Module {
     val registers = Output(Vec(32, UInt(32.W)))
     val stop = Output(Bool())
     val writebacks = Output(UInt(32.W))
+    val fault = if (cfg.enableFaultInjection) Some(new FaultInjectionIO(cfg)) else None
   })
   val cpu = Module(new ThreeCats())
   val imem = Module(new InstructionROM(Array(
@@ -27,6 +28,7 @@ class CachedProgramTop(cfg: CacheConfig, latency: Int) extends Module {
     0x00000073  // ecall
   )))
   val adapter = Module(new CacheAdapter(cfg))
+  io.fault.foreach(_ <> adapter.fault.get)
   val memory = Module(new DelayedMem(latency, 256))
   cpu.io.imem <> imem.cpuPort
   adapter.cpuPort <> cpu.io.dmem

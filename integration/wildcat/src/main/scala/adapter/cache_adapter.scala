@@ -13,6 +13,8 @@ class CacheAdapter(cfg: CacheConfig) extends PipeConDevice(32) {
 
   val cache = Module(new SetAssociativeCache(cfg))
   val mem_port = IO(Flipped(new PipeConIO(32)))
+  val fault = if (cfg.enableFaultInjection) Some(IO(new FaultInjectionIO(cfg))) else None
+  fault.foreach(_ <> cache.io.fault.get)
 
   val debug_cpu_state = IO(Output(UInt(2.W)))
   val debug_mem_state = IO(Output(UInt(3.W)))

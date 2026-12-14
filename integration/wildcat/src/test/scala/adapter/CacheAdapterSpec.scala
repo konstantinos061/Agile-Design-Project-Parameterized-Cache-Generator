@@ -22,6 +22,14 @@ class PipeConMemory(dut: CacheAdapter, responseDelay: Int = 0) {
   dut.cpuPort.wrMask.poke(0.U)
   dut.mem_port.ack.poke(false.B)
   dut.mem_port.rdData.poke(0.U)
+  dut.fault.foreach { fault =>
+    fault.cmd.valid.poke(false.B)
+    fault.cmd.bits.structure.poke(FaultStructure.data)
+    fault.cmd.bits.set.poke(0.U)
+    fault.cmd.bits.way.poke(0.U)
+    fault.cmd.bits.bit.poke(0.U)
+    fault.resp.ready.poke(false.B)
+  }
 
   private def initialWord(addr: Long): BigInt = BigInt(addr ^ 0x5a5a1234L) & BigInt("ffffffff", 16)
   def word(addr: Long): BigInt = words.getOrElse(addr, initialWord(addr))
@@ -86,6 +94,47 @@ class PipeConMemory(dut: CacheAdapter, responseDelay: Int = 0) {
 
 class CacheAdapterSpec extends AnyFlatSpec with ChiselScalatestTester {
   behavior of "CacheAdapter"
+
+  it should "forward fault commands and stable applied or rejected completions" in {
+    val cfg = CacheConfig(capacityBytes = 64, numWays = 2, enableFaultInjection = true)
+    test(new CacheAdapter(cfg)) { dut =>
+      val mem = new PipeConMemory(dut, responseDelay = 1)
+      val value = BigInt("12345678", 16)
+      mem.access(0, write = true, data = value)
+      val fault = dut.fault.get
+      for ((structure, expected) <- Seq((FaultStructure.data, FaultStatus.applied),
+          (7.U, FaultStatus.unsupportedStructure))) {
+        fault.cmd.bits.structure.poke(structure)
+        fault.cmd.bits.bit.poke(3.U)
+        fault.cmd.valid.poke(true.B)
+        var waited = 0
+        while (!fault.cmd.ready.peekBoolean() && waited < 20) {
+          dut.clock.step()
+          waited += 1
+        }
+        assert(fault.cmd.ready.peekBoolean(), "adapter did not accept injection within 20 cycles")
+        dut.clock.step()
+        fault.cmd.valid.poke(false.B)
+        waited = 0
+        while (!fault.resp.valid.peekBoolean() && waited < 20) {
+          dut.clock.step()
+          waited += 1
+        }
+        assert(fault.resp.valid.peekBoolean(), "adapter did not forward completion within 20 cycles")
+        for (_ <- 0 until 3) {
+          fault.resp.valid.expect(true.B)
+          fault.resp.bits.status.expect(expected)
+          fault.cmd.ready.expect(false.B)
+          dut.clock.step()
+        }
+        fault.resp.ready.poke(true.B)
+        dut.clock.step()
+        fault.resp.ready.poke(false.B)
+        assert(mem.access(0) == (value ^ 8))
+      }
+      assert(mem.writes.isEmpty)
+    }
+  }
 
   for (ways <- Seq(1, 2, 4); replacement <- Seq(RoundRobin, TreePLRU, RandomReplacement)) {
     it should s"refill a line on a read miss and serve later hits without memory traffic ($ways ways, $replacement)" in {

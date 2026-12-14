@@ -4,6 +4,11 @@ import chisel3._
 import chisel3.util._
 import chisel3.util.random.LFSR
 
+/** Separate from CacheState: the eleven normal telemetry encodings stay stable. */
+private object FaultState extends ChiselEnum {
+  val idle, read, write, respond = Value
+}
+
 /** Blocking, set-associative cache with selectable write-back or write-through policy.
   * Write-back stores allocate on a miss. Write-through stores do not.
   */
@@ -26,6 +31,15 @@ class SetAssociativeCache(cfg: CacheConfig) extends Module {
 
   // ---------------------------------------------------------------- state
   val state = RegInit(sIdle)
+  private val faultState = if (cfg.enableFaultInjection) Some(RegInit(FaultState.idle)) else None
+  private val faultCommand = if (cfg.enableFaultInjection) Some(Reg(new FaultCommand(cfg))) else None
+  private val faultStatus = if (cfg.enableFaultInjection) Some(Reg(FaultStatus())) else None
+  private val faultIdle = faultState.map(_ === FaultState.idle).getOrElse(true.B)
+  private val faultRead = faultState.map(s => s === FaultState.read && !reset.asBool).getOrElse(false.B)
+  private val faultDataRead = faultCommand.map(cmd => faultRead && cmd.structure === FaultStructure.data)
+    .getOrElse(false.B)
+  private val faultTagRead = faultCommand.map(cmd => faultRead && cmd.structure === FaultStructure.tag)
+    .getOrElse(false.B)
   val addrReg = Reg(UInt(cfg.addrWidth.W)) // latched request address
   val isWriteReg = Reg(Bool())
   val writeDataReg = Reg(UInt(cfg.wordBits.W))
@@ -75,10 +89,31 @@ class SetAssociativeCache(cfg: CacheConfig) extends Module {
   io.stat.evictDirty := false.B
   io.stat.evictAddr := 0.U
 
-  io.req.ready := state === sIdle
+  io.req.ready := state === sIdle && faultIdle
+  io.fault.foreach { fault =>
+    fault.cmd.ready := state === sIdle && faultIdle && !reset.asBool
+    // At an idle boundary an offered injection wins over an offered CPU request.
+    io.req.ready := state === sIdle && faultIdle && !fault.cmd.valid && !reset.asBool
+    fault.resp.valid := faultState.get === FaultState.respond && !reset.asBool
+    fault.resp.bits.status := faultStatus.get
+  }
   val readIdx = cfg.indexOf(io.req.bits.addr)
-  val tagsRd = VecInit(tagMem.map(_.read(readIdx, io.req.fire)))
-  val linesRd = VecInit(dataMem.map(_.read(readIdx, io.req.fire)))
+  private val faultIdx = faultCommand.map { cmd =>
+    if (cfg.indexBits == 0) 0.U else cmd.set(cfg.indexBits - 1, 0)
+  }
+  private val faultWay = faultCommand.map { cmd =>
+    if (cfg.numWays == 1) 0.U else cmd.way(cfg.wayBits - 1, 0)
+  }
+  val dataReadIdx = faultIdx.map(idx => Mux(faultDataRead, idx, readIdx)).getOrElse(readIdx)
+  val tagReadIdx = faultIdx.map(idx => Mux(faultTagRead, idx, readIdx)).getOrElse(readIdx)
+  val tagsRd = VecInit(tagMem.zipWithIndex.map { case (mem, w) =>
+    val injectRead = faultWay.map(way => faultTagRead && way === w.U).getOrElse(false.B)
+    mem.read(tagReadIdx, io.req.fire || injectRead)
+  })
+  val linesRd = VecInit(dataMem.zipWithIndex.map { case (mem, w) =>
+    val injectRead = faultWay.map(way => faultDataRead && way === w.U).getOrElse(false.B)
+    mem.read(dataReadIdx, io.req.fire || injectRead)
+  })
   val setValid = if (cfg.numSets == 1) validBits(0) else validBits(reqIdx)
   val setDirty = if (cfg.numSets == 1) dirtyBits(0) else dirtyBits(reqIdx)
   def wayBit(bits: Vec[Bool], way: UInt): Bool =
@@ -106,13 +141,21 @@ class SetAssociativeCache(cfg: CacheConfig) extends Module {
   val tagRd = if (cfg.numWays == 1) tagsRd(0) else tagsRd(lookupWay)
   val lineRd = if (cfg.numWays == 1) linesRd(0) else linesRd(lookupWay)
 
-  // Store hits and refills share one physical write port in each way.
+  // Stores, refills and injection share one physical write port in each way.
   val dataWriteEnable = WireDefault(false.B)
   val dataWriteLine = WireDefault(0.U(cfg.lineBits.W))
   val dataWriteWay = WireDefault(victimWay)
+  val dataWriteIdx = WireDefault(reqIdx)
+  val tagWriteEnable = WireDefault(false.B)
+  val tagWriteTag = WireDefault(reqTag)
+  val tagWriteWay = WireDefault(victimWay)
+  val tagWriteIdx = WireDefault(reqIdx)
   for (w <- 0 until cfg.numWays) {
     when(dataWriteEnable && dataWriteWay === w.U) {
-      dataMem(w).write(reqIdx, dataWriteLine)
+      dataMem(w).write(dataWriteIdx, dataWriteLine)
+    }
+    when(tagWriteEnable && tagWriteWay === w.U) {
+      tagMem(w).write(tagWriteIdx, tagWriteTag)
     }
   }
 
@@ -293,9 +336,7 @@ class SetAssociativeCache(cfg: CacheConfig) extends Module {
 
           dataWriteEnable := true.B
           dataWriteLine := installedLine
-          for (w <- 0 until cfg.numWays) {
-            when(victimWay === w.U) { tagMem(w).write(reqIdx, reqTag) }
-          }
+          tagWriteEnable := true.B
           wayBit(setValid, victimWay) := true.B
           wayBit(setDirty, victimWay) := isWriteReg && cfg.isWriteBack.B
           nextVictim.foreach { next =>
@@ -314,6 +355,73 @@ class SetAssociativeCache(cfg: CacheConfig) extends Module {
       io.resp.valid := true.B
       when(io.resp.ready) {
         state := sIdle
+      }
+    }
+  }
+
+  io.fault.foreach { fault =>
+    val injectionState = faultState.get
+    val command = faultCommand.get
+    val status = faultStatus.get
+    val targetWidth = MuxLookup(fault.cmd.bits.structure, 0.U)(
+      cfg.faultTargets.map(target => target.code.U -> target.bitWidth.U))
+    val targetValid = if (cfg.numSets == 1) validBits(0) else validBits(faultIdx.get)
+    val targetDirty = if (cfg.numSets == 1) dirtyBits(0) else dirtyBits(faultIdx.get)
+    switch(injectionState) {
+      is(FaultState.idle) {
+        when(fault.cmd.fire) {
+          command := fault.cmd.bits
+          // Reject malformed commands without issuing a memory read or write.
+          injectionState := FaultState.respond
+          when(targetWidth === 0.U) {
+            status := FaultStatus.unsupportedStructure
+          }.elsewhen(fault.cmd.bits.set >= cfg.numSets.U) {
+            status := FaultStatus.invalidSet
+          }.elsewhen(fault.cmd.bits.way >= cfg.numWays.U) {
+            status := FaultStatus.invalidWay
+          }.elsewhen(fault.cmd.bits.bit >= targetWidth) {
+            status := FaultStatus.invalidBit
+          }.otherwise {
+            status := FaultStatus.applied
+            injectionState := FaultState.read
+          }
+        }
+      }
+      is(FaultState.read) {
+        // Data/tag use their shared synchronous read port. Metadata waits here
+        // too, keeping the same commit edge for every supported structure.
+        injectionState := FaultState.write
+      }
+      is(FaultState.write) {
+        when(!reset.asBool) {
+          switch(command.structure) {
+            is(FaultStructure.data) {
+              val oldLine = if (cfg.numWays == 1) linesRd(0) else linesRd(faultWay.get)
+              dataWriteEnable := true.B
+              dataWriteIdx := faultIdx.get
+              dataWriteWay := faultWay.get
+              dataWriteLine := oldLine ^ UIntToOH(command.bit, cfg.lineBits)
+            }
+            is(FaultStructure.tag) {
+              val oldTag = if (cfg.numWays == 1) tagsRd(0) else tagsRd(faultWay.get)
+              tagWriteEnable := true.B
+              tagWriteIdx := faultIdx.get
+              tagWriteWay := faultWay.get
+              tagWriteTag := oldTag ^ UIntToOH(command.bit, cfg.tagBits)
+            }
+            is(FaultStructure.valid) {
+              wayBit(targetValid, faultWay.get) := !wayBit(targetValid, faultWay.get)
+            }
+            is(FaultStructure.dirty) {
+              wayBit(targetDirty, faultWay.get) := !wayBit(targetDirty, faultWay.get)
+            }
+          }
+        }
+        // Completion becomes visible only after the actual storage write edge.
+        injectionState := FaultState.respond
+      }
+      is(FaultState.respond) {
+        when(fault.resp.fire) { injectionState := FaultState.idle }
       }
     }
   }
