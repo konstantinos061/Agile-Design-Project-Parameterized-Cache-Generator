@@ -76,9 +76,19 @@ class SetAssociativeCache(cfg: CacheConfig) extends Module {
   io.stat.evictAddr := 0.U
 
   io.req.ready := state === sIdle
-  val readIdx = cfg.indexOf(io.req.bits.addr)
-  val tagsRd = VecInit(tagMem.map(_.read(readIdx, io.req.fire)))
-  val linesRd = VecInit(dataMem.map(_.read(readIdx, io.req.fire)))
+  // >>>>>>>>>>>>>>>>>>>> FI CHANGED (fault injection) >>>>>>>>>>>>>>>>>>>>
+  // A tag/data flip borrows the existing read port for one cycle (no extra RAM port).
+  // With faultInjection = false these wires stay constant and synthesis removes them.
+  // original:
+  //   val readIdx = cfg.indexOf(io.req.bits.addr)
+  //   val tagsRd = VecInit(tagMem.map(_.read(readIdx, io.req.fire)))
+  //   val linesRd = VecInit(dataMem.map(_.read(readIdx, io.req.fire)))
+  val fiRead = WireDefault(false.B)
+  val fiReadIdx = WireDefault(0.U(cfg.setBits.W))
+  val readIdx = Mux(fiRead, fiReadIdx, cfg.indexOf(io.req.bits.addr))
+  val tagsRd = VecInit(tagMem.map(_.read(readIdx, io.req.fire || fiRead)))
+  val linesRd = VecInit(dataMem.map(_.read(readIdx, io.req.fire || fiRead)))
+  // <<<<<<<<<<<<<<<<<<<< FI END <<<<<<<<<<<<<<<<<<<<
   val setValid = if (cfg.numSets == 1) validBits(0) else validBits(reqIdx)
   val setDirty = if (cfg.numSets == 1) dirtyBits(0) else dirtyBits(reqIdx)
   def wayBit(bits: Vec[Bool], way: UInt): Bool =
@@ -110,11 +120,25 @@ class SetAssociativeCache(cfg: CacheConfig) extends Module {
   val dataWriteEnable = WireDefault(false.B)
   val dataWriteLine = WireDefault(0.U(cfg.lineBits.W))
   val dataWriteWay = WireDefault(victimWay)
+  val dataWriteIdx = WireDefault(reqIdx) // FI ADDED: a flip writes another set
   for (w <- 0 until cfg.numWays) {
     when(dataWriteEnable && dataWriteWay === w.U) {
-      dataMem(w).write(reqIdx, dataWriteLine)
+      dataMem(w).write(dataWriteIdx, dataWriteLine) // FI CHANGED, original: dataMem(w).write(reqIdx, dataWriteLine)
     }
   }
+
+  // >>>>>>>>>>>>>>>>>>>> FI ADDED (fault injection) >>>>>>>>>>>>>>>>>>>>
+  // Refills and FI tag flips share one tag write port in each way (same idea as the data port).
+  val tagWriteEnable = WireDefault(false.B)
+  val tagWriteWay = WireDefault(victimWay)
+  val tagWriteIdx = WireDefault(reqIdx)
+  val tagWriteValue = WireDefault(reqTag)
+  for (w <- 0 until cfg.numWays) {
+    when(tagWriteEnable && tagWriteWay === w.U) {
+      tagMem(w).write(tagWriteIdx, tagWriteValue)
+    }
+  }
+  // <<<<<<<<<<<<<<<<<<<< FI END <<<<<<<<<<<<<<<<<<<<
 
   def selectWord(line: UInt, wordIdx: UInt): UInt =
     line.asTypeOf(Vec(cfg.wordsPerLine, UInt(cfg.wordBits.W)))(wordIdx)
@@ -293,9 +317,13 @@ class SetAssociativeCache(cfg: CacheConfig) extends Module {
 
           dataWriteEnable := true.B
           dataWriteLine := installedLine
-          for (w <- 0 until cfg.numWays) {
-            when(victimWay === w.U) { tagMem(w).write(reqIdx, reqTag) }
-          }
+          // >>>>>>>>>>>>>>>>>>>> FI CHANGED (fault injection) >>>>>>>>>>>>>>>>>>>>
+          // original:
+          //   for (w <- 0 until cfg.numWays) {
+          //     when(victimWay === w.U) { tagMem(w).write(reqIdx, reqTag) }
+          //   }
+          tagWriteEnable := true.B // way = victimWay, idx = reqIdx, value = reqTag (defaults)
+          // <<<<<<<<<<<<<<<<<<<< FI END <<<<<<<<<<<<<<<<<<<<
           wayBit(setValid, victimWay) := true.B
           wayBit(setDirty, victimWay) := isWriteReg && cfg.isWriteBack.B
           nextVictim.foreach { next =>
@@ -317,6 +345,68 @@ class SetAssociativeCache(cfg: CacheConfig) extends Module {
       }
     }
   }
+
+  // >>>>>>>>>>>>>>>>>>>> FI ADDED (fault injection) >>>>>>>>>>>>>>>>>>>>
+  // ---------------------------------------------------------------- fault hook
+  // Only generated when cfg.faultInjection is true.
+  //  cycle t   : request accepted (cache idle). valid/dirty are flipped right away.
+  //              tag/data: the entry is read through the normal read port.
+  //  cycle t+1 : tag/data: write back the read value XOR a one-hot mask.
+  // While a flip is pending or busy, the CPU request waits, so the two never collide.
+  io.fault.foreach { f =>
+    val fiPhase2 = RegInit(false.B)
+    val fiRegion = Reg(UInt(2.W))
+    val fiSet = Reg(UInt(cfg.setBits.W))
+    val fiWay = Reg(UInt(cfg.wayBits.W))
+    val fiBit = Reg(UInt(cfg.faultBitWidth.W))
+
+    def pickSet(bits: Vec[Vec[Bool]], set: UInt): Vec[Bool] =
+      if (cfg.numSets == 1) bits(0) else bits(set)
+    def pickWay[T <: Data](v: Vec[T], way: UInt): T =
+      if (cfg.numWays == 1) v(0) else v(way)
+
+    f.ready := state === sIdle && !fiPhase2
+    io.req.ready := state === sIdle && !fiPhase2 && !f.valid // fault goes first
+
+    when(f.fire) {
+      fiRegion := f.bits.region
+      fiSet := f.bits.set
+      fiWay := f.bits.way
+      fiBit := f.bits.bit
+
+      when(f.bits.region === FaultRegionCode.valid.U) {
+        val b = wayBit(pickSet(validBits, f.bits.set), f.bits.way)
+        b := !b
+      }
+      if (cfg.isWriteBack) {
+        when(f.bits.region === FaultRegionCode.dirty.U) {
+          val b = wayBit(pickSet(dirtyBits, f.bits.set), f.bits.way)
+          b := !b
+        }
+      }
+      when(f.bits.region === FaultRegionCode.tag.U || f.bits.region === FaultRegionCode.data.U) {
+        fiRead := true.B
+        fiReadIdx := f.bits.set
+        fiPhase2 := true.B
+      }
+    }
+
+    when(fiPhase2) {
+      fiPhase2 := false.B
+      when(fiRegion === FaultRegionCode.tag.U) {
+        tagWriteEnable := true.B
+        tagWriteWay := fiWay
+        tagWriteIdx := fiSet
+        tagWriteValue := pickWay(tagsRd, fiWay) ^ UIntToOH(fiBit, cfg.tagBits)
+      }.otherwise {
+        dataWriteEnable := true.B
+        dataWriteWay := fiWay
+        dataWriteIdx := fiSet
+        dataWriteLine := pickWay(linesRd, fiWay) ^ UIntToOH(fiBit, cfg.lineBits)
+      }
+    }
+  }
+  // <<<<<<<<<<<<<<<<<<<< FI END <<<<<<<<<<<<<<<<<<<<
 }
 
 class DirectMappedReadCache(cfg: CacheConfig) extends SetAssociativeCache(cfg) {
