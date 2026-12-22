@@ -1,9 +1,5 @@
 # Cache parity and the existing fault injector
 
-The cache supports optional detection of stored-bit errors. The existing
-four-region injector and random/targeted planner are retained. There is one
-injector interface, with no manifest or additional Python tooling.
-
 ## Configuration
 
 ```scala
@@ -90,19 +86,3 @@ execution are checked for 16 more cycles. The fixture is local to that test file
 
 Random/targeted campaign automation and measured hardware overhead remain future
 work. These tests demonstrate controlled single-bit detection.
-
-## Synthesis preservation
-
-`dontTouch` retains separate valid/dirty flag and check registers through Chisel
-compilation. Downstream synthesis must also preserve the copies; merging them
-would remove their error detection. For Yosys, after `proc` and before `opt` or
-`synth`, run the small constraint file from `cache-generator`:
-
-```text
-script preserve-metadata.ys
-```
-
-Other synthesis tools need equivalent keep/no-merge constraints. The former
-`synthesis` folder and its Python self-test are removed. The four-line constraint
-is retained for hardware correctness; it is not needed to run RTL simulation.
-Full mapped-netlist and physical verification remain separate work.
