@@ -31,8 +31,10 @@ case class CacheConfig(
     writePolicy: WritePolicy = WriteBack,
     numWays: Int = 1,
     replacementPolicy: ReplacementPolicy = RoundRobin,
-    lfsrSeed: BigInt = 1, // FI CHANGED: only a comma added
-    faultInjection: Boolean = false // FI ADDED: adds the fault hook port; false = unchanged cache
+    lfsrSeed: BigInt = 1,
+    faultInjection: Boolean = false,
+    enableDataParity: Boolean = false,
+    enableMetadataParity: Boolean = false
 ) {
   require(isPow2(capacityBytes), "capacityBytes must be a power of two")
   require(isPow2(lineBytes), "lineBytes must be a power of two")
@@ -68,6 +70,14 @@ case class CacheConfig(
   val wordBits = wordBytes * 8
   val beatBits = memBeatBytes * 8
   val lineBits = lineBytes * 8
+  val dataParityBits = if (enableDataParity) wordsPerLine else 0
+  val storedLineBits = lineBits + dataParityBits
+  val storedTagBits = tagBits + (if (enableMetadataParity) 1 else 0)
+  val hasParity = enableDataParity || enableMetadataParity
+
+  // Existing four-region injector widths.
+  val setBits = math.max(1, indexBits)
+  val faultBitWidth = log2Ceil(math.max(lineBits, tagBits))
 
   // Address split: | tag | index | offset |
   def tagOf(a: UInt): UInt = a(addrWidth - 1, indexBits + offsetBits)
@@ -77,21 +87,14 @@ case class CacheConfig(
   def lineBaseOf(a: UInt): UInt = Cat(a(addrWidth - 1, offsetBits), 0.U(offsetBits.W))
   def wordBaseOf(a: UInt): UInt =
     if (byteOffsetBits == 0) a else Cat(a(addrWidth - 1, byteOffsetBits), 0.U(byteOffsetBits.W))
-
-  // >>>>>>>>>>>>>>>>>>>> FI ADDED (fault injection) >>>>>>>>>>>>>>>>>>>>
-  // Widths of the fault hook fields
-  val setBits = math.max(1, indexBits)                          // same width as indexOf(...)
-  val faultBitWidth = log2Ceil(math.max(lineBits, tagBits))     // enough for any bit of a line or tag
-  // <<<<<<<<<<<<<<<<<<<< FI END <<<<<<<<<<<<<<<<<<<<
 }
 
-// >>>>>>>>>>>>>>>>>>>> FI ADDED (fault injection) >>>>>>>>>>>>>>>>>>>>
 /** Region codes on the hook port. FaultPlanner uses the same numbers. */
 object FaultRegionCode {
-  val data = 0
-  val tag = 1
-  val valid = 2
-  val dirty = 3
+  val data = CacheStructure.dataCode
+  val tag = CacheStructure.tagCode
+  val valid = CacheStructure.validCode
+  val dirty = CacheStructure.dirtyCode
 }
 
 /** "flip bit `bit` of `region` in entry (`set`, `way`)".
@@ -103,7 +106,37 @@ class FaultReq(cfg: CacheConfig) extends Bundle {
   val way = UInt(cfg.wayBits.W)
   val bit = UInt(cfg.faultBitWidth.W)
 }
-// <<<<<<<<<<<<<<<<<<<< FI END <<<<<<<<<<<<<<<<<<<<
+
+/** Protection groups, independent of injection targets and command protocols.
+  * Keep the existing three-bit report encoding: data=0, tag=1, valid=2, dirty=3.
+  */
+object CacheStructure {
+  val width = 3
+  val dataCode = 0
+  val tagCode = 1
+  val validCode = 2
+  val dirtyCode = 3
+  def data: UInt = dataCode.U(width.W)
+  def tag: UInt = tagCode.U(width.W)
+  def valid: UInt = validCode.U(width.W)
+  def dirty: UInt = dirtyCode.U(width.W)
+}
+
+object ParityErrorContext extends ChiselEnum {
+  val load, partialStore, writeback, metadataLookup = Value
+}
+
+/** First parity error. Metadata cannot establish a trusted resident line address. */
+class ParityErrorInfo(cfg: CacheConfig) extends Bundle {
+  val requestAddr = UInt(cfg.addrWidth.W)
+  val lineAddr = UInt(cfg.addrWidth.W)
+  val lineAddrValid = Bool()
+  val structure = UInt(CacheStructure.width.W)
+  val set = UInt(math.max(1, cfg.indexBits).W)
+  val way = UInt(cfg.wayBits.W)
+  val word = UInt(math.max(1, cfg.wordIdxBits).W)
+  val context = ParityErrorContext()
+}
 
 /** CPU request. writeMask selects the bytes updated by a store. */
 class CacheReq(cfg: CacheConfig) extends Bundle {
@@ -159,10 +192,8 @@ class CacheIO(cfg: CacheConfig) extends Bundle {
   val memWriteData = Decoupled(new MemWriteData(cfg))
   val memWriteResp = Flipped(Decoupled(new MemWriteResp(cfg)))
   val stat = Output(new CacheStats(cfg))
-  // >>>>>>>>>>>>>>>>>>>> FI ADDED (fault injection) >>>>>>>>>>>>>>>>>>>>
-  // Only exists when cfg.faultInjection is true
   val fault = if (cfg.faultInjection) Some(Flipped(Decoupled(new FaultReq(cfg)))) else None
-  // <<<<<<<<<<<<<<<<<<<< FI END <<<<<<<<<<<<<<<<<<<<
+  val parityError = if (cfg.hasParity) Some(Output(Valid(new ParityErrorInfo(cfg)))) else None
 }
 
 class CacheStats(cfg: CacheConfig) extends Bundle {

@@ -13,6 +13,10 @@ class CacheAdapter(cfg: CacheConfig) extends PipeConDevice(32) {
 
   val cache = Module(new SetAssociativeCache(cfg))
   val mem_port = IO(Flipped(new PipeConIO(32)))
+  val fault = if (cfg.faultInjection) Some(IO(Flipped(Decoupled(new FaultReq(cfg))))) else None
+  fault.foreach(_ <> cache.io.fault.get)
+  val parityError = if (cfg.hasParity) Some(IO(Output(Valid(new ParityErrorInfo(cfg))))) else None
+  parityError.foreach(_ := cache.io.parityError.get)
 
   val debug_cpu_state = IO(Output(UInt(2.W)))
   val debug_mem_state = IO(Output(UInt(3.W)))
