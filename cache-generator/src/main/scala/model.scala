@@ -31,9 +31,13 @@ case class CacheConfig(
     writePolicy: WritePolicy = WriteBack,
     numWays: Int = 1,
     replacementPolicy: ReplacementPolicy = RoundRobin,
-    lfsrSeed: BigInt = 1, // FI CHANGED: only a comma added
-    faultInjection: Boolean = false // FI ADDED: adds the fault hook port; false = unchanged cache
+    lfsrSeed: BigInt = 1,
+    faultInjection: Boolean = false,
+    enableDataParity: Boolean = false,
+    enableMetadataParity: Boolean = false,
+    enableFaultInjection: Boolean = false // Optional legacy command/response adapter.
 ) {
+  require(!(faultInjection && enableFaultInjection), "select only one fault-injection interface")
   require(isPow2(capacityBytes), "capacityBytes must be a power of two")
   require(isPow2(lineBytes), "lineBytes must be a power of two")
   require(isPow2(wordBytes), "wordBytes must be a power of two")
@@ -68,6 +72,24 @@ case class CacheConfig(
   val wordBits = wordBytes * 8
   val beatBits = memBeatBytes * 8
   val lineBits = lineBytes * 8
+  val dataParityBits = if (enableDataParity) wordsPerLine else 0
+  val storedLineBits = lineBits + dataParityBits
+  val storedTagBits = tagBits + (if (enableMetadataParity) 1 else 0)
+  val hasParity = enableDataParity || enableMetadataParity
+
+  // Physical storage descriptions are independent of any injector protocol.
+  val storageTargets: Seq[CacheStorageTargetInfo] = CacheStorageTarget.targets(this)
+  val storageSetBits = math.max(1, indexBits)
+  // Public widths retained from feature/fault-injector.
+  val setBits = storageSetBits
+  val faultBitWidth = log2Ceil(math.max(lineBits, tagBits))
+  val storageBitBits = math.max(1, log2Ceil(math.max(lineBits, tagBits) + 1))
+
+  // Compatibility with the existing command protocol, which can encode invalid locations.
+  val faultSetBits = math.max(1, log2Ceil(numSets + 1))
+  val faultWayBits = math.max(1, log2Ceil(numWays + 1))
+  val faultBitBits = storageBitBits
+  val faultTargets: Seq[FaultTarget] = storageTargets.map(t => FaultTarget(t.name, t.code, t.bitWidth))
 
   // Address split: | tag | index | offset |
   def tagOf(a: UInt): UInt = a(addrWidth - 1, indexBits + offsetBits)
@@ -77,15 +99,8 @@ case class CacheConfig(
   def lineBaseOf(a: UInt): UInt = Cat(a(addrWidth - 1, offsetBits), 0.U(offsetBits.W))
   def wordBaseOf(a: UInt): UInt =
     if (byteOffsetBits == 0) a else Cat(a(addrWidth - 1, byteOffsetBits), 0.U(byteOffsetBits.W))
-
-  // >>>>>>>>>>>>>>>>>>>> FI ADDED (fault injection) >>>>>>>>>>>>>>>>>>>>
-  // Widths of the fault hook fields
-  val setBits = math.max(1, indexBits)                          // same width as indexOf(...)
-  val faultBitWidth = log2Ceil(math.max(lineBits, tagBits))     // enough for any bit of a line or tag
-  // <<<<<<<<<<<<<<<<<<<< FI END <<<<<<<<<<<<<<<<<<<<
 }
 
-// >>>>>>>>>>>>>>>>>>>> FI ADDED (fault injection) >>>>>>>>>>>>>>>>>>>>
 /** Region codes on the hook port. FaultPlanner uses the same numbers. */
 object FaultRegionCode {
   val data = 0
@@ -103,7 +118,6 @@ class FaultReq(cfg: CacheConfig) extends Bundle {
   val way = UInt(cfg.wayBits.W)
   val bit = UInt(cfg.faultBitWidth.W)
 }
-// <<<<<<<<<<<<<<<<<<<< FI END <<<<<<<<<<<<<<<<<<<<
 
 /** CPU request. writeMask selects the bytes updated by a store. */
 class CacheReq(cfg: CacheConfig) extends Bundle {
@@ -159,10 +173,9 @@ class CacheIO(cfg: CacheConfig) extends Bundle {
   val memWriteData = Decoupled(new MemWriteData(cfg))
   val memWriteResp = Flipped(Decoupled(new MemWriteResp(cfg)))
   val stat = Output(new CacheStats(cfg))
-  // >>>>>>>>>>>>>>>>>>>> FI ADDED (fault injection) >>>>>>>>>>>>>>>>>>>>
-  // Only exists when cfg.faultInjection is true
   val fault = if (cfg.faultInjection) Some(Flipped(Decoupled(new FaultReq(cfg)))) else None
-  // <<<<<<<<<<<<<<<<<<<< FI END <<<<<<<<<<<<<<<<<<<<
+  val legacyFault = if (cfg.enableFaultInjection) Some(new FaultInjectionIO(cfg)) else None
+  val parityError = if (cfg.hasParity) Some(Output(Valid(new ParityErrorInfo(cfg)))) else None
 }
 
 class CacheStats(cfg: CacheConfig) extends Bundle {
