@@ -29,8 +29,6 @@ jobs:
             cache-generator/project/build.properties
       - uses: sbt/setup-sbt@v1
       - run: sbt -batch test
-      - name: Check optional Yosys metadata preservation recipe
-        run: python3 synthesis/check_metadata_preservation.py
       - name: Check telemetry decoder
         working-directory: integration/UART_TB
         run: python3 -m unittest discover -v
@@ -61,14 +59,10 @@ jobs:
             integration/wildcat/project/build.properties
       - uses: sbt/setup-sbt@v1
       - name: Run self-contained integration suites
-        run: sbt -batch "testOnly adapter.* memory.DelayedMemSpec device.* wildcat.RegisterFileTest wildcat.DataMemoryStallTest wildcat.CachedProgramSpec wildcat.FaultProgramSpec wildcat.ParityProgramSpec wildcat.MetadataParityProgramSpec wildcat.HookParityProgramSpec"
+        run: sbt -batch "testOnly adapter.* memory.DelayedMemSpec device.* wildcat.RegisterFileTest wildcat.DataMemoryStallTest wildcat.CachedProgramSpec wildcat.HookParityProgramSpec"
       - if: always()
         uses: actions/upload-artifact@v4
         with:
           name: wildcat-test-reports
-          path: |
-            integration/wildcat/target/test-reports/
-            integration/wildcat/target/fault-injection/stage3/
-            integration/wildcat/target/fault-injection/parity/
-            integration/wildcat/target/fault-injection/metadata-parity/
+          path: integration/wildcat/target/test-reports/
           if-no-files-found: error

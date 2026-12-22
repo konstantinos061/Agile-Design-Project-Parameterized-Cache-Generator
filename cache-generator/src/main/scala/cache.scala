@@ -22,7 +22,7 @@ class SetAssociativeCache(cfg: CacheConfig) extends Module {
     Some(RegInit(VecInit(Seq.fill(cfg.numSets)(VecInit(Seq.fill(cfg.numWays)(false.B)))))) else None
   if (cfg.enableMetadataParity) {
     // Both copies are intentional independent storage, including without injection.
-    // Downstream synthesis must also preserve the flops; see synthesis/preserve-metadata.ys.
+    // Downstream synthesis must also preserve the flops; see preserve-metadata.ys.
     dontTouch(validBits)
     dontTouch(dirtyBits)
     dontTouch(validParity.get)
@@ -103,37 +103,24 @@ class SetAssociativeCache(cfg: CacheConfig) extends Module {
   io.stat.evictDirty := false.B
   io.stat.evictAddr := 0.U
 
-  // One owner reserves this internal hook. Production parity does not require an owner.
-  val storageMutation = Wire(new CacheStorageMutationPort(cfg))
-  storageMutation.canStart := state === sIdle && !halted && !reset.asBool
-  storageMutation.busy := false.B
-  storageMutation.read.valid := false.B
-  storageMutation.read.bits := 0.U.asTypeOf(new CacheStorageLocation(cfg))
-  storageMutation.flip.valid := false.B
-  storageMutation.flip.bits := 0.U.asTypeOf(new CacheStorageBitFlip(cfg))
-  io.fault.foreach(fault => cache.fault.CacheFaultHook.connect(cfg, fault, storageMutation, reset.asBool))
-  io.legacyFault.foreach(fault => CacheFaultInjector.connect(cfg, fault, storageMutation, reset.asBool))
-  io.req.ready := storageMutation.canStart && !storageMutation.busy
-
+  io.req.ready := state === sIdle && !halted && !reset.asBool
+  // The optional injector borrows these RAM read ports; normal writes encode parity.
+  val faultDataRead = WireDefault(false.B)
+  val faultTagRead = WireDefault(false.B)
+  val faultReadSet = WireDefault(0.U(cfg.setBits.W))
+  val faultReadWay = WireDefault(0.U(cfg.wayBits.W))
   val readIdx = cfg.indexOf(io.req.bits.addr)
-  private val mutationRead = storageMutation.read.bits
-  private val mutationReadAllowed = storageMutation.read.valid && storageMutation.busy && storageMutation.canStart &&
-    mutationRead.set < cfg.numSets.U && mutationRead.way < cfg.numWays.U
-  private val mutationDataRead = mutationReadAllowed &&
-    (mutationRead.target === CacheStorageTarget.data || mutationRead.target === CacheStorageTarget.dataParity)
-  private val mutationTagRead = mutationReadAllowed &&
-    (mutationRead.target === CacheStorageTarget.tag || mutationRead.target === CacheStorageTarget.tagParity)
-  val dataReadIdx = Mux(mutationDataRead, mutationRead.set, readIdx)
-  val tagReadIdx = Mux(mutationTagRead, mutationRead.set, readIdx)
+  val dataReadIdx = Mux(faultDataRead, faultReadSet, readIdx)
+  val tagReadIdx = Mux(faultTagRead, faultReadSet, readIdx)
   val storedTagsRd = VecInit(tagMem.zipWithIndex.map { case (mem, w) =>
-    val injectRead = mutationTagRead && mutationRead.way === w.U
+    val injectRead = faultTagRead && faultReadWay === w.U
     mem.read(tagReadIdx, io.req.fire || injectRead)
   })
   val tagsRd = VecInit(storedTagsRd.map(_(cfg.tagBits - 1, 0)))
   private val tagParitiesRd = if (cfg.enableMetadataParity)
     Some(VecInit(storedTagsRd.map(_(cfg.tagBits)))) else None
   val storedLinesRd = VecInit(dataMem.zipWithIndex.map { case (mem, w) =>
-    val injectRead = mutationDataRead && mutationRead.way === w.U
+    val injectRead = faultDataRead && faultReadWay === w.U
     mem.read(dataReadIdx, io.req.fire || injectRead)
   })
   val linesRd = VecInit(storedLinesRd.map(_(cfg.lineBits - 1, 0)))
@@ -187,7 +174,7 @@ class SetAssociativeCache(cfg: CacheConfig) extends Module {
   val dataWriteIdx = WireDefault(reqIdx)
   val tagWriteEnable = WireDefault(false.B)
   val tagWriteTag = WireDefault(reqTag)
-  private val tagWriteParity = if (cfg.enableMetadataParity) Some(WireDefault(CacheParity.tagParity(tagWriteTag))) else None
+  private val tagWriteParity = if (cfg.enableMetadataParity) Some(WireDefault(tagWriteTag.xorR)) else None
   val tagWriteWay = WireDefault(victimWay)
   val tagWriteIdx = WireDefault(reqIdx)
   for (w <- 0 until cfg.numWays) {
@@ -218,7 +205,10 @@ class SetAssociativeCache(cfg: CacheConfig) extends Module {
   }
 
   /** One even-parity bit per word. XORing it with the word must yield zero. */
-  def wordParities(line: UInt): UInt = CacheParity.wordParities(line, cfg)
+  def wordParities(line: UInt): UInt =
+    VecInit((0 until cfg.wordsPerLine).map { word =>
+      line((word + 1) * cfg.wordBits - 1, word * cfg.wordBits).xorR
+    }).asUInt
 
   private val lookupParity = paritiesRd.map(p => if (cfg.numWays == 1) p(0) else p(lookupWay))
   if (cfg.enableMetadataParity) {
@@ -227,7 +217,7 @@ class SetAssociativeCache(cfg: CacheConfig) extends Module {
     val badDirty = VecInit((0 until cfg.numWays).map(w => setDirty(w) ^ setDirtyParity.get(w)))
     // Invalid tag RAM is uninitialized. Only independently validated live tags count.
     val badTag = VecInit((0 until cfg.numWays).map(w =>
-      setValid(w) && !badValid(w) && (CacheParity.tagParity(tagsRd(w)) ^ tagParitiesRd.get(w))))
+      setValid(w) && !badValid(w) && (tagsRd(w).xorR ^ tagParitiesRd.get(w))))
     val validError = badValid.asUInt.orR
     val dirtyError = badDirty.asUInt.orR
     val tagError = badTag.asUInt.orR
@@ -472,86 +462,59 @@ class SetAssociativeCache(cfg: CacheConfig) extends Module {
     }
   }
 
-  // Raw mutation boundary: storage owns check-bit preservation and RAM packing.
-  // This section knows no injector protocol, seed, trigger, or completion status.
-  private val mutation = storageMutation.flip.bits
-  private val mutationWidth = MuxLookup(mutation.target, 0.U)(
-    cfg.storageTargets.map(target => target.code.U -> target.bitWidth.U))
-  when(!reset.asBool) {
-    when(storageMutation.read.valid) {
-      assert(storageMutation.canStart && storageMutation.busy, "mutation read must reserve an idle cache")
-      assert(mutationRead.set < cfg.numSets.U && mutationRead.way < cfg.numWays.U,
-        "mutation read location must be validated by its owner")
+  // Existing four-region injector: flags change at acceptance, RAM one edge later.
+  // These raw updates preserve check bits; legitimate updates above maintain them.
+  io.fault.foreach { fault =>
+    val pending = RegInit(false.B)
+    val saved = Reg(new FaultReq(cfg))
+    val ramTarget = fault.bits.region === FaultRegionCode.data.U ||
+      fault.bits.region === FaultRegionCode.tag.U
+    val targetWidth = MuxLookup(fault.bits.region, 1.U)(Seq(
+      FaultRegionCode.data.U -> cfg.lineBits.U, FaultRegionCode.tag.U -> cfg.tagBits.U))
+    val legal = fault.bits.set < cfg.numSets.U && fault.bits.way < cfg.numWays.U &&
+      fault.bits.bit < targetWidth
+    fault.ready := state === sIdle && !pending && !halted && !reset.asBool && legal
+    io.req.ready := state === sIdle && !pending && !fault.valid && !halted && !reset.asBool
+    faultDataRead := fault.fire && fault.bits.region === FaultRegionCode.data.U
+    faultTagRead := fault.fire && fault.bits.region === FaultRegionCode.tag.U
+    faultReadSet := fault.bits.set
+    faultReadWay := fault.bits.way
+
+    def flagSet(bits: Vec[Vec[Bool]], set: UInt): Vec[Bool] =
+      if (cfg.numSets == 1) bits(0) else bits(set)
+    when(fault.fire) {
+      when(ramTarget) { saved := fault.bits; pending := true.B }
+      when(fault.bits.region === FaultRegionCode.valid.U) {
+        val bit = wayBit(flagSet(validBits, fault.bits.set), fault.bits.way)
+        bit := !bit
+      }
+      if (cfg.isWriteBack) {
+        when(fault.bits.region === FaultRegionCode.dirty.U) {
+          val bit = wayBit(flagSet(dirtyBits, fault.bits.set), fault.bits.way)
+          bit := !bit
+        }
+      }
     }
-    when(storageMutation.flip.valid) {
-      assert(storageMutation.canStart && storageMutation.busy, "mutation flip must reserve an idle cache")
-      assert(mutation.set < cfg.numSets.U && mutation.way < cfg.numWays.U &&
-        mutationWidth =/= 0.U && mutation.bit < mutationWidth,
-        "mutation flip target and bit must be validated by its owner")
-    }
-  }
-  when(storageMutation.flip.valid && storageMutation.canStart && storageMutation.busy &&
-      mutation.set < cfg.numSets.U && mutation.way < cfg.numWays.U &&
-      mutationWidth =/= 0.U && mutation.bit < mutationWidth) {
-    val targetValid = if (cfg.numSets == 1) validBits(0) else validBits(mutation.set)
-    val targetDirty = if (cfg.numSets == 1) dirtyBits(0) else dirtyBits(mutation.set)
-    val targetValidParity = validParity.map(p => if (cfg.numSets == 1) p(0) else p(mutation.set))
-    val targetDirtyParity = dirtyParity.map(p => if (cfg.numSets == 1) p(0) else p(mutation.set))
-    switch(mutation.target) {
-      is(CacheStorageTarget.data) {
-        val oldLine = if (cfg.numWays == 1) linesRd(0) else linesRd(mutation.way)
+    when(pending && !reset.asBool && !halted) {
+      pending := false.B
+      when(saved.region === FaultRegionCode.data.U) {
         dataWriteEnable := true.B
-        dataWriteIdx := mutation.set
-        dataWriteWay := mutation.way
-        dataWriteLine := oldLine ^ UIntToOH(mutation.bit, cfg.lineBits)
-        // Injection models a stored upset, not a legitimate encoded write.
-        dataWriteParity.foreach { parity =>
-          parity := (if (cfg.numWays == 1) paritiesRd.get(0) else paritiesRd.get(mutation.way))
-        }
-      }
-      is(CacheStorageTarget.dataParity) {
-        dataWriteParity.foreach { parity =>
-          dataWriteEnable := true.B
-          dataWriteIdx := mutation.set
-          dataWriteWay := mutation.way
-          dataWriteLine := (if (cfg.numWays == 1) linesRd(0) else linesRd(mutation.way))
-          val oldParity = if (cfg.numWays == 1) paritiesRd.get(0) else paritiesRd.get(mutation.way)
-          parity := oldParity ^ UIntToOH(mutation.bit, cfg.wordsPerLine)
-        }
-      }
-      is(CacheStorageTarget.tag) {
-        val oldTag = if (cfg.numWays == 1) tagsRd(0) else tagsRd(mutation.way)
+        dataWriteIdx := saved.set
+        dataWriteWay := saved.way
+        val old = if (cfg.numWays == 1) linesRd(0) else linesRd(saved.way)
+        dataWriteLine := old ^ UIntToOH(saved.bit, cfg.lineBits)
+        dataWriteParity.foreach(_ := (if (cfg.numWays == 1) paritiesRd.get(0) else paritiesRd.get(saved.way)))
+      }.otherwise {
         tagWriteEnable := true.B
-        tagWriteIdx := mutation.set
-        tagWriteWay := mutation.way
-        tagWriteTag := oldTag ^ UIntToOH(mutation.bit, cfg.tagBits)
-        tagWriteParity.foreach { p =>
-          p := (if (cfg.numWays == 1) tagParitiesRd.get(0) else tagParitiesRd.get(mutation.way))
-        }
-      }
-      is(CacheStorageTarget.tagParity) {
-        tagWriteParity.foreach { p =>
-          tagWriteEnable := true.B
-          tagWriteIdx := mutation.set
-          tagWriteWay := mutation.way
-          tagWriteTag := (if (cfg.numWays == 1) tagsRd(0) else tagsRd(mutation.way))
-          p := !(if (cfg.numWays == 1) tagParitiesRd.get(0) else tagParitiesRd.get(mutation.way))
-        }
-      }
-      is(CacheStorageTarget.valid) {
-        wayBit(targetValid, mutation.way) := !wayBit(targetValid, mutation.way)
-      }
-      is(CacheStorageTarget.dirty) {
-        wayBit(targetDirty, mutation.way) := !wayBit(targetDirty, mutation.way)
-      }
-      is(CacheStorageTarget.validParity) {
-        targetValidParity.foreach(p => wayBit(p, mutation.way) := !wayBit(p, mutation.way))
-      }
-      is(CacheStorageTarget.dirtyParity) {
-        targetDirtyParity.foreach(p => wayBit(p, mutation.way) := !wayBit(p, mutation.way))
+        tagWriteIdx := saved.set
+        tagWriteWay := saved.way
+        val old = if (cfg.numWays == 1) tagsRd(0) else tagsRd(saved.way)
+        tagWriteTag := old ^ UIntToOH(saved.bit, cfg.tagBits)
+        tagWriteParity.foreach(_ := (if (cfg.numWays == 1) tagParitiesRd.get(0) else tagParitiesRd.get(saved.way)))
       }
     }
   }
+
 }
 
 class DirectMappedReadCache(cfg: CacheConfig) extends SetAssociativeCache(cfg) {

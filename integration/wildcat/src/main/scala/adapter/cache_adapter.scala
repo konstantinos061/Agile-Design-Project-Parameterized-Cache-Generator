@@ -15,8 +15,6 @@ class CacheAdapter(cfg: CacheConfig) extends PipeConDevice(32) {
   val mem_port = IO(Flipped(new PipeConIO(32)))
   val fault = if (cfg.faultInjection) Some(IO(Flipped(Decoupled(new FaultReq(cfg))))) else None
   fault.foreach(_ <> cache.io.fault.get)
-  val legacyFault = if (cfg.enableFaultInjection) Some(IO(new FaultInjectionIO(cfg))) else None
-  legacyFault.foreach(_ <> cache.io.legacyFault.get)
   val parityError = if (cfg.hasParity) Some(IO(Output(Valid(new ParityErrorInfo(cfg))))) else None
   parityError.foreach(_ := cache.io.parityError.get)
 

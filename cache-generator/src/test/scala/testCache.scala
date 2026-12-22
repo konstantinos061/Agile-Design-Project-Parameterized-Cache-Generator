@@ -118,14 +118,7 @@ class CacheHarness(
     fault.bits.way.poke(0.U)
     fault.bits.bit.poke(0.U)
   }
-  dut.io.legacyFault.foreach { fault =>
-    fault.cmd.valid.poke(false.B)
-    fault.cmd.bits.structure.poke(FaultStructure.data)
-    fault.cmd.bits.set.poke(0.U)
-    fault.cmd.bits.way.poke(0.U)
-    fault.cmd.bits.bit.poke(0.U)
-    fault.resp.ready.poke(false.B)
-  }
+
 
   // ---------------------------------------------------------------- memory contents
   def memByte(addr: Long): Int = (((addr * 31) + 7) ^ (addr >> 8)).toInt & 0xff

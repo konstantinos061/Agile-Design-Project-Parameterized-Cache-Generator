@@ -34,10 +34,8 @@ case class CacheConfig(
     lfsrSeed: BigInt = 1,
     faultInjection: Boolean = false,
     enableDataParity: Boolean = false,
-    enableMetadataParity: Boolean = false,
-    enableFaultInjection: Boolean = false // Optional legacy command/response adapter.
+    enableMetadataParity: Boolean = false
 ) {
-  require(!(faultInjection && enableFaultInjection), "select only one fault-injection interface")
   require(isPow2(capacityBytes), "capacityBytes must be a power of two")
   require(isPow2(lineBytes), "lineBytes must be a power of two")
   require(isPow2(wordBytes), "wordBytes must be a power of two")
@@ -77,19 +75,9 @@ case class CacheConfig(
   val storedTagBits = tagBits + (if (enableMetadataParity) 1 else 0)
   val hasParity = enableDataParity || enableMetadataParity
 
-  // Physical storage descriptions are independent of any injector protocol.
-  val storageTargets: Seq[CacheStorageTargetInfo] = CacheStorageTarget.targets(this)
-  val storageSetBits = math.max(1, indexBits)
-  // Public widths retained from feature/fault-injector.
-  val setBits = storageSetBits
+  // Existing four-region injector widths.
+  val setBits = math.max(1, indexBits)
   val faultBitWidth = log2Ceil(math.max(lineBits, tagBits))
-  val storageBitBits = math.max(1, log2Ceil(math.max(lineBits, tagBits) + 1))
-
-  // Compatibility with the existing command protocol, which can encode invalid locations.
-  val faultSetBits = math.max(1, log2Ceil(numSets + 1))
-  val faultWayBits = math.max(1, log2Ceil(numWays + 1))
-  val faultBitBits = storageBitBits
-  val faultTargets: Seq[FaultTarget] = storageTargets.map(t => FaultTarget(t.name, t.code, t.bitWidth))
 
   // Address split: | tag | index | offset |
   def tagOf(a: UInt): UInt = a(addrWidth - 1, indexBits + offsetBits)
@@ -103,10 +91,10 @@ case class CacheConfig(
 
 /** Region codes on the hook port. FaultPlanner uses the same numbers. */
 object FaultRegionCode {
-  val data = 0
-  val tag = 1
-  val valid = 2
-  val dirty = 3
+  val data = CacheStructure.dataCode
+  val tag = CacheStructure.tagCode
+  val valid = CacheStructure.validCode
+  val dirty = CacheStructure.dirtyCode
 }
 
 /** "flip bit `bit` of `region` in entry (`set`, `way`)".
@@ -117,6 +105,37 @@ class FaultReq(cfg: CacheConfig) extends Bundle {
   val set = UInt(cfg.setBits.W)
   val way = UInt(cfg.wayBits.W)
   val bit = UInt(cfg.faultBitWidth.W)
+}
+
+/** Protection groups, independent of injection targets and command protocols.
+  * Keep the existing three-bit report encoding: data=0, tag=1, valid=2, dirty=3.
+  */
+object CacheStructure {
+  val width = 3
+  val dataCode = 0
+  val tagCode = 1
+  val validCode = 2
+  val dirtyCode = 3
+  def data: UInt = dataCode.U(width.W)
+  def tag: UInt = tagCode.U(width.W)
+  def valid: UInt = validCode.U(width.W)
+  def dirty: UInt = dirtyCode.U(width.W)
+}
+
+object ParityErrorContext extends ChiselEnum {
+  val load, partialStore, writeback, metadataLookup = Value
+}
+
+/** First parity error. Metadata cannot establish a trusted resident line address. */
+class ParityErrorInfo(cfg: CacheConfig) extends Bundle {
+  val requestAddr = UInt(cfg.addrWidth.W)
+  val lineAddr = UInt(cfg.addrWidth.W)
+  val lineAddrValid = Bool()
+  val structure = UInt(CacheStructure.width.W)
+  val set = UInt(math.max(1, cfg.indexBits).W)
+  val way = UInt(cfg.wayBits.W)
+  val word = UInt(math.max(1, cfg.wordIdxBits).W)
+  val context = ParityErrorContext()
 }
 
 /** CPU request. writeMask selects the bytes updated by a store. */
@@ -174,7 +193,6 @@ class CacheIO(cfg: CacheConfig) extends Bundle {
   val memWriteResp = Flipped(Decoupled(new MemWriteResp(cfg)))
   val stat = Output(new CacheStats(cfg))
   val fault = if (cfg.faultInjection) Some(Flipped(Decoupled(new FaultReq(cfg)))) else None
-  val legacyFault = if (cfg.enableFaultInjection) Some(new FaultInjectionIO(cfg)) else None
   val parityError = if (cfg.hasParity) Some(Output(Valid(new ParityErrorInfo(cfg)))) else None
 }
 
