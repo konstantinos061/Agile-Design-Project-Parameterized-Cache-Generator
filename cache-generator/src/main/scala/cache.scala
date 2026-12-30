@@ -204,7 +204,10 @@ class SetAssociativeCache(cfg: CacheConfig) extends Module {
     words.asUInt
   }
 
-  /** One even-parity bit per word. XORing it with the word must yield zero. */
+  /** One even-parity bit per word. XORing it with the word must yield zero. 
+   * XORs all 32 bits of a word together.
+   * Result is 1 if the word has an odd number of 1s, and 0 if even.
+   *  */
   def wordParities(line: UInt): UInt =
     VecInit((0 until cfg.wordsPerLine).map { word =>
       line((word + 1) * cfg.wordBits - 1, word * cfg.wordBits).xorR

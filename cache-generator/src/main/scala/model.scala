@@ -32,9 +32,9 @@ case class CacheConfig(
     numWays: Int = 1,
     replacementPolicy: ReplacementPolicy = RoundRobin,
     lfsrSeed: BigInt = 1,
-    faultInjection: Boolean = false,
-    enableDataParity: Boolean = false,
-    enableMetadataParity: Boolean = false
+    faultInjection: Boolean = false, // SWITCH1: just the fault injector [ELAB].
+    enableDataParity: Boolean = false, // SWITCH2: protect data bits only [ELAB].
+    enableMetadataParity: Boolean = false // SWITCH3: tag + 1 (parity), dirty + 1 (copy), valid + 1 (copy) [ELAB].
 ) {
   require(isPow2(capacityBytes), "capacityBytes must be a power of two")
   require(isPow2(lineBytes), "lineBytes must be a power of two")
@@ -70,9 +70,9 @@ case class CacheConfig(
   val wordBits = wordBytes * 8
   val beatBits = memBeatBytes * 8
   val lineBits = lineBytes * 8
-  val dataParityBits = if (enableDataParity) wordsPerLine else 0
-  val storedLineBits = lineBits + dataParityBits
-  val storedTagBits = tagBits + (if (enableMetadataParity) 1 else 0)
+  val dataParityBits = if (enableDataParity) wordsPerLine else 0 // parity bit for every 32 bit word in cache line.
+  val storedLineBits = lineBits + dataParityBits // total data + total parity per cache line.
+  val storedTagBits = tagBits + (if (enableMetadataParity) 1 else 0) // if parity for tag, then tag_bits + 1, else tag_bits.
   val hasParity = enableDataParity || enableMetadataParity
 
   // Existing four-region injector widths.
