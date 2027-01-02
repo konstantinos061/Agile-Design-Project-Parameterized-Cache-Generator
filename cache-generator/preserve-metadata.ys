@@ -1,0 +1,4 @@
+# Run after read_verilog/hierarchy/proc and before opt/synth. Keep both state
+# copies and their driving cells. Chisel dontTouch preserves these RTL names.
+# Explicit unions make %ci expand ALL four wire groups, not only the last one.
+setattr -set keep 1 w:validBits_* w:dirtyBits_* %u w:validParity_* %u w:dirtyParity_* %u %ci
