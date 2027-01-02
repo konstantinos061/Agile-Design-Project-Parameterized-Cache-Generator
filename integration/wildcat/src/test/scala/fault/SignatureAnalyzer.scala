@@ -1,6 +1,6 @@
 package wildcat.pipeline
 
-/** ===================== AUGUST: your part goes here =====================
+/**
   * Compare a faulty run with the golden (fault-free) run and return one of `outcomes`.
   * The campaign calls classify() once per run and writes the answer to the CSV column `outcome`.
   *

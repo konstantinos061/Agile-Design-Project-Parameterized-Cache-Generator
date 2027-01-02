@@ -84,5 +84,8 @@ regions at memory latencies 0 and 3. They observe mutation and verify that the
 following corrupted load does not commit; registers, error reports, and stopped
 execution are checked for 16 more cycles. The fixture is local to that test file.
 
-Random/targeted campaign automation and measured hardware overhead remain future
-work. These tests demonstrate controlled single-bit detection.
+Random and targeted campaign automation is implemented under
+`integration/wildcat/src/test/scala/fault/`, with make targets in `fi.mk` and
+figures in `plot_campaign.py`. See the implementation guide for commands and
+limitations. Measured hardware overhead remains future work. The directed tests
+above demonstrate controlled single-bit detection.
